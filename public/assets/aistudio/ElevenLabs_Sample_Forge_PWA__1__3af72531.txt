@@ -1,0 +1,1509 @@
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  Wand2,
+  FolderOpen,
+  Download,
+  Play,
+  Pause,
+  Repeat,
+  Settings,
+  Music,
+  Volume2,
+  Disc,
+  CheckCircle2,
+  AlertCircle,
+  Key,
+  Save,
+  Sparkles,
+  Loader2,
+  Trash2,
+  FileAudio,
+  Terminal,
+  X
+} from 'lucide-react';
+
+/**
+ * Helper: Converts an AudioBuffer to a standard 16-bit PCM WAV Blob.
+ */
+function audioBufferToWav(buffer) {
+  const numChannels = buffer.numberOfChannels;
+  const sampleRate = buffer.sampleRate;
+  const format = 1; // PCM
+  const bitDepth = 16;
+
+  const result = numChannels === 2
+    ? interleave(buffer.getChannelData(0), buffer.getChannelData(1))
+    : buffer.getChannelData(0);
+
+  return encodeWAV(result, format, sampleRate, numChannels, bitDepth);
+}
+
+function interleave(inputL, inputR) {
+  const length = inputL.length + inputR.length;
+  const result = new Float32Array(length);
+  let index = 0;
+  let inputIndex = 0;
+
+  while (index < length) {
+    result[index++] = inputL[inputIndex];
+    result[index++] = inputR[inputIndex];
+    inputIndex++;
+  }
+  return result;
+}
+
+function encodeWAV(samples, format, sampleRate, numChannels, bitDepth) {
+  const bytesPerSample = bitDepth / 8;
+  const blockAlign = numChannels * bytesPerSample;
+  const buffer = new ArrayBuffer(44 + samples.length * bytesPerSample);
+  const view = new DataView(buffer);
+
+  /* RIFF identifier */
+  writeString(view, 0, 'RIFF');
+  /* RIFF chunk length */
+  view.setUint32(4, 36 + samples.length * bytesPerSample, true);
+  /* RIFF type */
+  writeString(view, 8, 'WAVE');
+  /* format chunk identifier */
+  writeString(view, 12, 'fmt ');
+  /* format chunk length */
+  view.setUint32(16, 16, true);
+  /* sample format (raw) */
+  view.setUint16(20, format, true);
+  /* channel count */
+  view.setUint16(22, numChannels, true);
+  /* sample rate */
+  view.setUint32(24, sampleRate, true);
+  /* byte rate (sample rate * block align) */
+  view.setUint32(28, sampleRate * blockAlign, true);
+  /* block align (channel count * bytes per sample) */
+  view.setUint16(32, blockAlign, true);
+  /* bits per sample */
+  view.setUint16(34, bitDepth, true);
+  /* data chunk identifier */
+  writeString(view, 36, 'data');
+  /* data chunk length */
+  view.setUint32(40, samples.length * bytesPerSample, true);
+
+  floatTo16BitPCM(view, 44, samples);
+
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+function floatTo16BitPCM(output, offset, input) {
+  for (let i = 0; i < input.length; i++, offset += 2) {
+    const s = Math.max(-1, Math.min(1, input[i]));
+    output.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+}
+
+function writeString(view, offset, string) {
+  for (let i = 0; i < string.length; i++) {
+    view.setUint8(offset + i, string.charCodeAt(i));
+  }
+}
+
+const VIBE_PRESETS = {
+  detroit: 'gritty soulful Detroit piano and analog synth bassline, raw vintage saturation, dry studio mix',
+  sad_trap: 'dark emotional minor-key piano with ambient detuned pad, moody reverb, clean stereo width',
+  lofi: 'warm dusty Rhodes electric piano, subtle vinyl crackle, tape wobble, mellow analog warmth',
+  rage: 'aggressive distorted hypersaw synth lead, wide stereo unison, punchy modern digital timbre',
+  west_coast: 'bouncy G-funk moog synth lead and funky electric bass, crisp analog warmth, dry mix',
+};
+
+const MUSICAL_KEYS = [
+  'Cmin', 'C#min', 'Dmin', 'D#min', 'Emin', 'Fmin',
+  'F#min', 'Gmin', 'G#min', 'Amin', 'A#min', 'Bmin',
+  'Cmaj', 'Dmaj', 'Emaj', 'Fmaj', 'Gmaj', 'Amaj',
+];
+
+/**
+ * Enhances a raw user prompt with studio-grade directives for ElevenLabs.
+ */
+export function buildElevenLabsPrompt({
+  rawPrompt,
+  category,
+  bpm,
+  musicalKey,
+  vibePreset,
+}) {
+  const baseText = rawPrompt.trim();
+  const presetDetails = vibePreset && VIBE_PRESETS[vibePreset] ? `, ${VIBE_PRESETS[vibePreset]}` : '';
+
+  switch (category) {
+    case 'melody':
+      return `${baseText}${presetDetails}, instrumental melody loop only, ${bpm} BPM, key of ${musicalKey}, no drums, no percussion, clean studio recording, seamless loop`;
+    case 'one-shot':
+    case 'oneshot':
+      return `Single isolated ${baseText}${presetDetails} one-shot sample, key of ${musicalKey}, punchy transient, clean decay, dry studio recording, no background noise`;
+    case 'loop':
+    case 'drums':
+      return `${baseText}${presetDetails}, isolated drum groove loop, ${bpm} BPM, punchy transients, tight mix, no melody, seamless loop`;
+    case 'fx':
+      return `${baseText}${presetDetails}, producer transition sound effect, crisp high-resolution audio, clean stereo image`;
+    default:
+      return `${baseText}${presetDetails}`;
+  }
+}
+
+/**
+ * Builds an FL Studio friendly filename containing BPM and Key metadata.
+ */
+function buildFlSampleFilename({ prompt, bpm, musicalKey, category }) {
+  const sanitized = prompt
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 28);
+  const tag = category === 'one-shot' ? 'oneshot' : category;
+  return `${sanitized || 'sample'}_${tag}_${bpm}bpm_${musicalKey}.wav`;
+}
+
+/**
+ * Decodes an ArrayBuffer via Web Audio API and encodes it to a 16-bit PCM WAV Blob.
+ * Returns both the Blob and the decoded duration in seconds.
+ */
+export async function convertResponseToWavBlob(arrayBuffer) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const audioCtx = new AudioCtx();
+  const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+
+  const numChannels = audioBuffer.numberOfChannels;
+  const sampleRate = audioBuffer.sampleRate;
+  const numFrames = audioBuffer.length;
+  const bytesPerSample = 2; // 16-bit PCM
+  const blockAlign = numChannels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = numFrames * blockAlign;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  // RIFF / WAV Header
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true);  // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true); // 16-bit depth
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  // Interleave channels & convert Float32 (-1.0..1.0) to Int16
+  let offset = 44;
+  const channels = [];
+  for (let c = 0; c < numChannels; c++) {
+    channels.push(audioBuffer.getChannelData(c));
+  }
+
+  for (let i = 0; i < numFrames; i++) {
+    for (let c = 0; c < numChannels; c++) {
+      const sample = Math.max(-1, Math.min(1, channels[c][i]));
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+      offset += 2;
+    }
+  }
+
+  const duration = audioBuffer.duration;
+  await audioCtx.close();
+  return { blob: new Blob([buffer], { type: 'audio/wav' }), duration };
+}
+
+/**
+ * Slices a WAV Blob between startRatio and endRatio (0.0 to 1.0)
+ * and applies a 3ms fade-in/out to prevent clicks on cropped edges.
+ */
+export async function sliceWavBlob(wavBlob, startRatio, endRatio) {
+  const arrayBuffer = await wavBlob.arrayBuffer();
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const audioCtx = new AudioCtx();
+  const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+
+  const numChannels = audioBuffer.numberOfChannels;
+  const sampleRate = audioBuffer.sampleRate;
+  const totalFrames = audioBuffer.length;
+
+  const startFrame = Math.max(0, Math.floor(startRatio * totalFrames));
+  const endFrame = Math.min(totalFrames, Math.max(startFrame + 1, Math.floor(endRatio * totalFrames)));
+  const slicedFrames = endFrame - startFrame;
+
+  const bytesPerSample = 2;
+  const blockAlign = numChannels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = slicedFrames * blockAlign;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  // 3ms fade-in/out to prevent clicks on cropped edges
+  const fadeFrames = Math.min(Math.round(sampleRate * 0.003), Math.floor(slicedFrames / 2));
+  const channels = [];
+  for (let c = 0; c < numChannels; c++) {
+    channels.push(audioBuffer.getChannelData(c));
+  }
+
+  let offset = 44;
+  for (let i = 0; i < slicedFrames; i++) {
+    const sourceIdx = startFrame + i;
+    let gain = 1;
+    if (i < fadeFrames) gain = i / fadeFrames;
+    else if (slicedFrames - 1 - i < fadeFrames) gain = (slicedFrames - 1 - i) / fadeFrames;
+
+    for (let c = 0; c < numChannels; c++) {
+      const sample = Math.max(-1, Math.min(1, channels[c][sourceIdx] * gain));
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+      offset += 2;
+    }
+  }
+
+  await audioCtx.close();
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+/**
+ * Verifies read/write permission on a persisted FileSystemDirectoryHandle.
+ */
+async function verifyFolderPermission(handle) {
+  if (!handle) return false;
+  if (typeof handle.queryPermission === 'function') {
+    if ((await handle.queryPermission({ mode: 'readwrite' })) === 'granted') {
+      return true;
+    }
+  }
+  if (typeof handle.requestPermission === 'function') {
+    if ((await handle.requestPermission({ mode: 'readwrite' })) === 'granted') {
+      return true;
+    }
+  }
+  return true;
+}
+
+/**
+ * Draggable SampleCard component with waveform canvas and Start/End trim sliders.
+ */
+export function SampleCard({
+  wavBlob,
+  filename,
+  variationLabel,
+  flFolderHandle,
+  onLinkFolder,
+}) {
+  const [activeBlob, setActiveBlob] = useState(wavBlob);
+  const [blobUrl, setBlobUrl] = useState('');
+  const [peaks, setPeaks] = useState([]);
+  const [startTrim, setStartTrim] = useState(0); // 0..100
+  const [endTrim, setEndTrim] = useState(100);   // 0..100
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [savedStatus, setSavedStatus] = useState('idle'); // 'idle' | 'saving' | 'saved'
+
+  const canvasRef = useRef(null);
+  const audioRef = useRef(null);
+
+  // Extract waveform peaks from original WAV once
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const buf = await wavBlob.arrayBuffer();
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AudioCtx();
+        const decoded = await ctx.decodeAudioData(buf);
+        const data = decoded.getChannelData(0);
+        const bucketCount = 120;
+        const step = Math.floor(data.length / bucketCount);
+        const computed = [];
+
+        for (let i = 0; i < bucketCount; i++) {
+          let max = 0;
+          for (let j = 0; j < step; j++) {
+            const val = Math.abs(data[i * step + j] || 0);
+            if (val > max) max = val;
+          }
+          computed.push(max);
+        }
+        await ctx.close();
+        if (!cancelled) setPeaks(computed);
+      } catch (err) {
+        console.error('Failed to extract waveform peaks:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [wavBlob]);
+
+  // Re-slice WAV whenever trim handles move
+  useEffect(() => {
+    let cancelled = false;
+    if (startTrim === 0 && endTrim === 100) {
+      setActiveBlob(wavBlob);
+      return;
+    }
+    sliceWavBlob(wavBlob, startTrim / 100, endTrim / 100).then((sliced) => {
+      if (!cancelled) setActiveBlob(sliced);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [wavBlob, startTrim, endTrim]);
+
+  // Update object URL for playback, drag-and-drop, and download
+  useEffect(() => {
+    const url = URL.createObjectURL(activeBlob);
+    setBlobUrl(url);
+    setIsPlaying(false);
+    return () => URL.revokeObjectURL(url);
+  }, [activeBlob]);
+
+  // Draw waveform & dimmed cropped regions
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || peaks.length === 0) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const { width, height } = canvas;
+    ctx.clearRect(0, 0, width, height);
+
+    const barWidth = width / peaks.length;
+    peaks.forEach((peak, idx) => {
+      const pct = (idx / peaks.length) * 100;
+      const inSelection = pct >= startTrim && pct <= endTrim;
+      ctx.fillStyle = inSelection ? '#f97316' : '#3f3f46';
+      const barHeight = Math.max(4, peak * (height - 8));
+      const y = (height - barHeight) / 2;
+      ctx.fillRect(idx * barWidth + 1, y, Math.max(1, barWidth - 2), barHeight);
+    });
+  }, [peaks, startTrim, endTrim]);
+
+  const togglePlay = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (isPlaying) {
+      audio.pause();
+      setIsPlaying(false);
+    } else {
+      audio.currentTime = 0;
+      audio.play();
+      setIsPlaying(true);
+    }
+  };
+
+  const handleDragStart = (e) => {
+    if (!blobUrl) return;
+    e.dataTransfer.effectAllowed = 'copy';
+    e.dataTransfer.setData('DownloadURL', `audio/wav:${filename}:${blobUrl}`);
+  };
+
+  const handleSaveToFL = async () => {
+    setSavedStatus('saving');
+    try {
+      const handle = flFolderHandle ?? (await onLinkFolder());
+      if (!handle) {
+        setSavedStatus('idle');
+        return;
+      }
+      const allowed = await verifyFolderPermission(handle);
+      if (!allowed) {
+        setSavedStatus('idle');
+        return;
+      }
+      const fileHandle = await handle.getFileHandle(filename, { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(activeBlob);
+      await writable.close();
+      setSavedStatus('saved');
+      setTimeout(() => setSavedStatus('idle'), 2500);
+    } catch (err) {
+      console.error('Failed to write WAV to FL folder:', err);
+      setSavedStatus('idle');
+    }
+  };
+
+  return (
+    <div
+      draggable
+      onDragStart={handleDragStart}
+      className="flex flex-col gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-4 text-zinc-100 cursor-grab active:cursor-grabbing select-none shadow-lg"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          {variationLabel && (
+            <span className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] font-bold uppercase text-orange-400 shrink-0">
+              {variationLabel}
+            </span>
+          )}
+          <span className="text-sm font-medium truncate">{filename}</span>
+        </div>
+        <span className="text-[11px] text-zinc-400 shrink-0">Drag to FL Playlist</span>
+      </div>
+
+      {/* Waveform + Play Trigger */}
+      <div className="flex items-center gap-3 rounded-lg bg-zinc-950 p-2 border border-zinc-800/80">
+        <button
+          type="button"
+          onClick={togglePlay}
+          className="h-9 w-9 shrink-0 rounded-lg bg-zinc-800 hover:bg-zinc-700 flex items-center justify-center text-xs font-bold text-white"
+        >
+          {isPlaying ? '■' : '▶'}
+        </button>
+        <canvas ref={canvasRef} width={520} height={48} className="w-full h-12" />
+        {blobUrl && (
+          <audio
+            ref={audioRef}
+            src={blobUrl}
+            loop
+            onEnded={() => setIsPlaying(false)}
+          />
+        )}
+      </div>
+
+      {/* Start / End Crop Sliders */}
+      <div className="grid grid-cols-2 gap-3 text-[11px] text-zinc-400">
+        <label className="flex items-center gap-2">
+          <span className="w-16 shrink-0">Start {startTrim}%</span>
+          <input
+            type="range"
+            min={0}
+            max={Math.max(0, endTrim - 2)}
+            value={startTrim}
+            onChange={(e) => setStartTrim(Number(e.target.value))}
+            className="w-full accent-orange-500"
+          />
+        </label>
+        <label className="flex items-center gap-2">
+          <span className="w-16 shrink-0">End {endTrim}%</span>
+          <input
+            type="range"
+            min={Math.min(100, startTrim + 2)}
+            max={100}
+            value={endTrim}
+            onChange={(e) => setEndTrim(Number(e.target.value))}
+            className="w-full accent-orange-500"
+          />
+        </label>
+      </div>
+
+      {/* Actions */}
+      <div className="flex gap-2">
+        <button
+          type="button"
+          onClick={handleSaveToFL}
+          className="flex-1 rounded-lg bg-orange-600 hover:bg-orange-500 px-3 py-2 text-xs font-semibold text-white transition"
+        >
+          {savedStatus === 'saving'
+            ? 'Saving...'
+            : savedStatus === 'saved'
+            ? 'Saved to FL Browser ✓'
+            : flFolderHandle
+            ? 'Save to FL Folder'
+            : 'Link FL Folder & Save'}
+        </button>
+
+        {blobUrl && (
+          <a
+            href={blobUrl}
+            download={filename}
+            className="rounded-lg border border-zinc-700 hover:bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-300 transition flex items-center"
+          >
+            Download WAV
+          </a>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Helper: Generates a safe filename from the prompt and mode.
+ */
+function generateFilename(prompt, mode) {
+  const sanitized = prompt
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  const timestamp = new Date().toISOString().slice(11, 19).replace(/:/g, '');
+  return `EL_${mode}_${sanitized || 'sample'}_${timestamp}.wav`;
+}
+
+/**
+ * Preset prompts for quick inspiration
+ */
+const PRESETS = {
+  'one-shot': [
+    'Punchy analog 808 kick drum with heavy sub tail',
+    'Crisp trap snare with slight metallic ring',
+    'Cinematic sub drop boom with dark reverb',
+    'Foley glass shatter high frequency transient'
+  ],
+  loop: [
+    '124 BPM deep house rolling percussion drum loop',
+    '140 BPM darkUK garage shuffled hi-hat loop',
+    '90 BPM lo-fi hip hop dusty drum break',
+    'Ambient granular synth pad texture evolution'
+  ],
+  melody: [
+    '130 BPM melancholic dark piano chord progression in F minor',
+    '120 BPM euphoric synthwave arpeggio bassline',
+    '145 BPM flute melody trap lead with ethnic vibe',
+    '85 BPM jazzy Rhodes electric piano soul chords'
+  ]
+};
+
+export default function App() {
+  // Core Mode & Inputs
+  const [mode, setMode] = useState('one-shot'); // 'one-shot' | 'loop' | 'melody' | 'fx'
+  const [prompt, setPrompt] = useState('Punchy analog 808 kick drum with heavy sub tail');
+  const [duration, setDuration] = useState(2.0);
+  const [isLoopingSeamless, setIsLoopingSeamless] = useState(false);
+  const [promptInfluence, setPromptInfluence] = useState(0.35);
+
+  // Prompt Enhancement Controls (Vibe, BPM, Key)
+  const [vibePreset, setVibePreset] = useState('');
+  const [bpm, setBpm] = useState(140);
+  const [musicalKey, setMusicalKey] = useState('Fmin');
+  const [autoEnhance, setAutoEnhance] = useState(true);
+  const [batchCount, setBatchCount] = useState(1); // 1 or 3
+
+  // API & Config
+  const [apiKey, setApiKey] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
+
+  // Audio & WaveSurfer State
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [error, setError] = useState(null);
+  const [statusMessage, setStatusMessage] = useState(null);
+  const [currentWavBlob, setCurrentWavBlob] = useState(null);
+  const [currentFilename, setCurrentFilename] = useState('');
+  const [generatedSamples, setGeneratedSamples] = useState([]);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [loopPreview, setLoopPreview] = useState(false);
+  const [waveSurferReady, setWaveSurferReady] = useState(false);
+  const [history, setHistory] = useState([]);
+
+  // File System Access API (FL Studio Folder)
+  const [flFolderHandle, setFlFolderHandle] = useState(null);
+  const [flFolderName, setFlFolderName] = useState(null);
+
+  // Refs
+  const waveformContainerRef = useRef(null);
+  const waveSurferRef = useRef(null);
+  const audioCtxRef = useRef(null);
+
+  // 1. Setup PWA Manifest dynamically & Load API Key
+  useEffect(() => {
+    const savedKey = localStorage.getItem('elevenlabs_api_key');
+    if (savedKey) setApiKey(savedKey);
+
+    // Inject dynamic Web App Manifest for installable PWA
+    const manifest = {
+      name: 'ElevenLabs Sample Forge',
+      short_name: 'SampleForge',
+      start_url: '.',
+      display: 'standalone',
+      background_color: '#09090b',
+      theme_color: '#10b981',
+      description: 'Standalone AI Audio Sample Generator for FL Studio & DAWs',
+      icons: [
+        {
+          src: 'data:image/svg+xml;base64,' + btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="20" fill="#10b981"/><path d="M30 70V30l40 20z" fill="#09090b"/></svg>'),
+          sizes: '192x192',
+          type: 'image/svg+xml'
+        }
+      ]
+    };
+    const manifestBlob = new Blob([JSON.stringify(manifest)], { type: 'application/json' });
+    const manifestUrl = URL.createObjectURL(manifestBlob);
+    let link = document.querySelector("link[rel~='manifest']");
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'manifest';
+      document.head.appendChild(link);
+    }
+    link.href = manifestUrl;
+
+    // Load WaveSurfer.js from CDN
+    if (!window.WaveSurfer) {
+      const script = document.createElement('script');
+      script.src = 'https://unpkg.com/wavesurfer.js@7/dist/wavesurfer.min.js';
+      script.async = true;
+      script.onload = () => setWaveSurferReady(true);
+      document.body.appendChild(script);
+    } else {
+      setWaveSurferReady(true);
+    }
+
+    return () => {
+      if (waveSurferRef.current) {
+        waveSurferRef.current.destroy();
+      }
+      URL.revokeObjectURL(manifestUrl);
+    };
+  }, []);
+
+  // 2. Initialize WaveSurfer when ready & container exists
+  useEffect(() => {
+    if (!waveSurferReady || !waveformContainerRef.current) return;
+
+    if (waveSurferRef.current) {
+      waveSurferRef.current.destroy();
+    }
+
+    const ws = window.WaveSurfer.create({
+      container: waveformContainerRef.current,
+      waveColor: '#3f3f46',
+      progressColor: '#10b981',
+      cursorColor: '#34d399',
+      barWidth: 3,
+      barGap: 2,
+      barRadius: 3,
+      height: 120,
+      normalize: true,
+    });
+
+    ws.on('play', () => setIsPlaying(true));
+    ws.on('pause', () => setIsPlaying(false));
+    ws.on('finish', () => {
+      if (loopPreview) {
+        ws.play(0);
+      } else {
+        setIsPlaying(false);
+      }
+    });
+
+    waveSurferRef.current = ws;
+
+    if (currentWavBlob) {
+      ws.loadBlob(currentWavBlob);
+    }
+  }, [waveSurferReady]);
+
+  // Keep loopPreview reference fresh in WaveSurfer finish event
+  useEffect(() => {
+    if (!waveSurferRef.current) return;
+    const ws = waveSurferRef.current;
+    ws.un('finish');
+    ws.on('finish', () => {
+      if (loopPreview) {
+        ws.play(0);
+      } else {
+        setIsPlaying(false);
+      }
+    });
+  }, [loopPreview]);
+
+  // Mode Change defaults
+  const handleModeChange = (newMode) => {
+    setMode(newMode);
+    if (newMode === 'one-shot') {
+      setDuration(1.5);
+      setIsLoopingSeamless(false);
+      setLoopPreview(false);
+    } else if (newMode === 'loop') {
+      setDuration(4.0);
+      setIsLoopingSeamless(true);
+      setLoopPreview(true);
+    } else if (newMode === 'melody') {
+      setDuration(8.0);
+      setIsLoopingSeamless(true);
+      setLoopPreview(true);
+    } else if (newMode === 'fx') {
+      setDuration(3.0);
+      setIsLoopingSeamless(false);
+      setLoopPreview(false);
+    }
+  };
+
+  // Save API Key
+  const saveApiKey = (key) => {
+    setApiKey(key);
+    localStorage.setItem('elevenlabs_api_key', key);
+  };
+
+  // Helper to show temporary status toast
+  const showStatus = (msg) => {
+    setStatusMessage(msg);
+    setTimeout(() => setStatusMessage(null), 4000);
+  };
+
+  // Link FL Studio Folder via File System Access API
+  const handleLinkFolder = async () => {
+    setError(null);
+    if (!('showDirectoryPicker' in window)) {
+      setError('Your browser does not support direct folder linking (showDirectoryPicker). Please use Chrome, Edge, or Brave on desktop.');
+      return null;
+    }
+    try {
+      const dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      setFlFolderHandle(dirHandle);
+      setFlFolderName(dirHandle.name);
+      showStatus(`Linked folder: ${dirHandle.name}`);
+      return dirHandle;
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        setError('Could not link folder: ' + err.message);
+      }
+      return null;
+    }
+  };
+
+  // Save WAV directly to linked FL Studio folder or trigger browser download
+  const saveWavFile = async (blob, filename) => {
+    if (!blob) return;
+    if (flFolderHandle) {
+      try {
+        const allowed = await verifyFolderPermission(flFolderHandle);
+        if (!allowed) {
+          setError('Permission denied to write to the linked folder.');
+          return;
+        }
+        const fileHandle = await flFolderHandle.getFileHandle(filename, { create: true });
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        showStatus(`Saved ${filename} to ${flFolderName || 'FL folder'}!`);
+        return;
+      } catch (err) {
+        console.error('Direct save failed, falling back to download:', err);
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showStatus(`Downloaded ${filename}`);
+  };
+
+  // Generate Sample(s) via ElevenLabs API
+  const handleGenerate = async () => {
+    setError(null);
+    if (!apiKey.trim()) {
+      setShowSettings(true);
+      setError('Please enter your ElevenLabs API key first.');
+      return;
+    }
+    if (!prompt.trim()) {
+      setError('Please enter a sound prompt.');
+      return;
+    }
+
+    setIsGenerating(true);
+    const finalPrompt = autoEnhance
+      ? buildElevenLabsPrompt({
+          rawPrompt: prompt,
+          category: mode,
+          bpm,
+          musicalKey,
+          vibePreset,
+        })
+      : prompt.trim();
+
+    try {
+      const requests = Array.from({ length: batchCount }, async (_, index) => {
+        let response;
+
+        if (mode === 'melody' && duration > 8) {
+          // POST /v1/music with music_v2_5 for longer melodies (>8s)
+          response = await fetch('https://api.elevenlabs.io/v1/music', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'xi-api-key': apiKey.trim()
+            },
+            body: JSON.stringify({
+              prompt: finalPrompt,
+              model_id: 'music_v2_5',
+              music_length_ms: Math.round(duration * 1000),
+              force_instrumental: true
+            })
+          });
+        } else {
+          // POST /v1/sound-generation with eleven_text_to_sound_v3
+          response = await fetch('https://api.elevenlabs.io/v1/sound-generation', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'xi-api-key': apiKey.trim()
+            },
+            body: JSON.stringify({
+              text: finalPrompt,
+              model_id: 'eleven_text_to_sound_v3',
+              duration_seconds: Number(duration),
+              prompt_influence: Number(promptInfluence),
+              loop: Boolean(isLoopingSeamless)
+            })
+          });
+        }
+
+        if (!response.ok) {
+          let errDetail = `HTTP ${response.status}`;
+          try {
+            const errJson = await response.json();
+            errDetail = errJson.detail?.message || JSON.stringify(errJson.detail) || errDetail;
+          } catch (_) {}
+          throw new Error(`Take ${index + 1} failed: ${errDetail}`);
+        }
+
+        const arrayBuffer = await response.arrayBuffer();
+        const { blob: wavBlob, duration: decodedDuration } = await convertResponseToWavBlob(arrayBuffer);
+        const baseName = buildFlSampleFilename({
+          prompt,
+          bpm,
+          musicalKey,
+          category: mode,
+        });
+        const filename =
+          batchCount > 1 ? baseName.replace('.wav', `_v${index + 1}.wav`) : baseName;
+
+        return {
+          id: `${Date.now()}-${index}`,
+          prompt,
+          mode,
+          duration: decodedDuration.toFixed(2),
+          filename,
+          wavBlob,
+          blob: wavBlob,
+          loop: isLoopingSeamless,
+          variationLabel: batchCount > 1 ? `Take ${index + 1}` : undefined,
+        };
+      });
+
+      const results = await Promise.allSettled(requests);
+      const succeeded = results
+        .filter((r) => r.status === 'fulfilled')
+        .map((r) => r.value);
+
+      if (succeeded.length === 0) {
+        setError('All variations failed to generate. Check your ElevenLabs API key or quota.');
+      } else {
+        const first = succeeded[0];
+        setCurrentWavBlob(first.wavBlob);
+        setCurrentFilename(first.filename);
+
+        if (waveSurferRef.current) {
+          await waveSurferRef.current.loadBlob(first.wavBlob);
+          waveSurferRef.current.play();
+        }
+
+        setGeneratedSamples((prev) => [...succeeded, ...prev]);
+        setHistory((prev) => [...succeeded, ...prev].slice(0, 15));
+        showStatus(
+          batchCount > 1
+            ? `Generated ${succeeded.length} variation(s) ready to trim & drag!`
+            : `Generated ${first.duration}s WAV sample ready!`
+        );
+      }
+    } catch (err) {
+      setError(err.message || 'An unexpected error occurred during generation.');
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  // Load a sample from history
+  const loadFromHistory = (item) => {
+    setCurrentWavBlob(item.blob);
+    setCurrentFilename(item.filename);
+    setPrompt(item.prompt);
+    setMode(item.mode);
+    setIsLoopingSeamless(item.loop);
+    if (waveSurferRef.current) {
+      waveSurferRef.current.loadBlob(item.blob);
+      waveSurferRef.current.play();
+    }
+  };
+
+  const togglePlay = () => {
+    if (!waveSurferRef.current || !currentWavBlob) return;
+    waveSurferRef.current.playPause();
+  };
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 font-sans selection:bg-emerald-500/30 selection:text-emerald-200 pb-12">
+      {/* Header / Nav */}
+      <header className="border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-30">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center shadow-lg shadow-emerald-900/30">
+              <Disc className="w-5 h-5 text-zinc-950 animate-spin" style={{ animationDuration: '8s' }} />
+            </div>
+            <div>
+              <h1 className="font-bold text-base sm:text-lg tracking-tight leading-none flex items-center gap-2">
+                Sample Forge
+                <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                  PWA
+                </span>
+              </h1>
+              <p className="text-[11px] text-zinc-400 mt-0.5">ElevenLabs v3 SFX & Music v2.5</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 sm:gap-3">
+            {/* Link FL Studio Folder Button */}
+            <button
+              onClick={() => setShowSetupGuide(!showSetupGuide)}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-medium border transition-colors ${
+                showSetupGuide
+                  ? 'bg-zinc-800 border-emerald-500/50 text-emerald-400'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
+              }`}
+              title="Quick Setup Checklist"
+            >
+              <Terminal className="w-4 h-4 text-emerald-400" />
+              <span className="hidden sm:inline">Setup</span>
+            </button>
+
+            <button
+              onClick={() => setShowSettings(!showSettings)}
+              className={`p-2 rounded-lg border transition-colors ${
+                showSettings || !apiKey
+                  ? 'bg-zinc-800 border-emerald-500/50 text-emerald-400'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+              }`}
+              title="API Key Settings"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
+        {/* Notifications */}
+        {error && (
+          <div className="bg-red-500/10 border border-red-500/30 text-red-300 px-4 py-3 rounded-xl flex items-start gap-3 text-sm">
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-400" />
+            <div className="flex-1">{error}</div>
+            <button onClick={() => setError(null)} className="text-red-400 hover:text-red-200 text-xs">Dismiss</button>
+          </div>
+        )}
+
+        {statusMessage && (
+          <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 px-4 py-3 rounded-xl flex items-center gap-3 text-sm">
+            <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-400" />
+            <span>{statusMessage}</span>
+          </div>
+        )}
+
+        {/* API Key Drawer */}
+        {(showSettings || !apiKey) && (
+          <div className="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-5 shadow-xl">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Key className="w-4 h-4 text-emerald-400" />
+                ElevenLabs API Key
+              </div>
+              {apiKey && (
+                <button
+                  onClick={() => setShowSettings(false)}
+                  className="text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  Close
+                </button>
+              )}
+            </div>
+            <p className="text-xs text-zinc-400 mb-3">
+              Stored locally in your browser (`localStorage`). Never sent anywhere except directly to `api.elevenlabs.io`.
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(e) => saveApiKey(e.target.value)}
+                placeholder="sk_..."
+                className="flex-1 bg-zinc-950 border border-zinc-800 rounded-lg px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500"
+              />
+              <button
+                onClick={() => setShowSettings(false)}
+                className="px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-sm font-medium transition-colors"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Quick Setup Checklist Drawer */}
+        {showSetupGuide && (
+          <div className="bg-zinc-900/95 border border-zinc-800 rounded-2xl p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Terminal className="w-4 h-4 text-emerald-400" />
+                Quick Setup Checklist to Run It
+              </div>
+              <button
+                onClick={() => setShowSetupGuide(false)}
+                className="text-zinc-400 hover:text-zinc-200 p-1 rounded-lg hover:bg-zinc-800 transition-colors"
+                aria-label="Close setup checklist"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <ol className="space-y-3 text-xs sm:text-sm text-zinc-300">
+              <li className="flex gap-3">
+                <span className="flex-shrink-0 w-5 h-5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center justify-center text-xs font-bold mt-0.5">
+                  1
+                </span>
+                <div className="space-y-1 min-w-0">
+                  <div className="font-semibold text-zinc-100">Scaffold Next.js</div>
+                  <code className="block bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-xs font-mono text-emerald-300 overflow-x-auto">
+                    npx create-next-app@latest fl-sample-studio --typescript --tailwind --app
+                  </code>
+                </div>
+              </li>
+
+              <li className="flex gap-3">
+                <span className="flex-shrink-0 w-5 h-5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center justify-center text-xs font-bold mt-0.5">
+                  2
+                </span>
+                <div className="space-y-1">
+                  <div className="font-semibold text-zinc-100">Add API Key</div>
+                  <p className="text-xs text-zinc-400">
+                    Create <code className="text-emerald-300 font-mono bg-zinc-950 px-1.5 py-0.5 rounded border border-zinc-800">.env.local</code> in the root folder and add{' '}
+                    <code className="text-emerald-300 font-mono bg-zinc-950 px-1.5 py-0.5 rounded border border-zinc-800">ELEVENLABS_API_KEY=your_key</code>.
+                  </p>
+                </div>
+              </li>
+
+              <li className="flex gap-3">
+                <span className="flex-shrink-0 w-5 h-5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center justify-center text-xs font-bold mt-0.5">
+                  3
+                </span>
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-zinc-100">Drop in the 6 files</div>
+                  <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs font-mono text-zinc-300">
+                    <li className="bg-zinc-950 border border-zinc-800/80 rounded px-2.5 py-1.5">• app/api/generate/route.ts</li>
+                    <li className="bg-zinc-950 border border-zinc-800/80 rounded px-2.5 py-1.5">• utils/audioToWav.ts</li>
+                    <li className="bg-zinc-950 border border-zinc-800/80 rounded px-2.5 py-1.5">• utils/formatSampleName.ts</li>
+                    <li className="bg-zinc-950 border border-zinc-800/80 rounded px-2.5 py-1.5">• utils/enhancePrompt.ts</li>
+                    <li className="bg-zinc-950 border border-zinc-800/80 rounded px-2.5 py-1.5">• components/SampleCard.tsx</li>
+                    <li className="bg-zinc-950 border border-zinc-800/80 rounded px-2.5 py-1.5">• app/page.tsx + app/layout.tsx + public/manifest.json + public/sw.js</li>
+                  </ul>
+                </div>
+              </li>
+
+              <li className="flex gap-3">
+                <span className="flex-shrink-0 w-5 h-5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center justify-center text-xs font-bold mt-0.5">
+                  4
+                </span>
+                <div className="space-y-1">
+                  <div className="font-semibold text-zinc-100">Install as Standalone App</div>
+                  <p className="text-xs text-zinc-400">
+                    Run <code className="text-emerald-300 font-mono bg-zinc-950 px-1.5 py-0.5 rounded border border-zinc-800">npm run dev</code> (or deploy to Vercel), open in Chrome/Edge, and click the Install icon in the address bar so it runs as a standalone desktop window next to FL Studio.
+                  </p>
+                </div>
+              </li>
+            </ol>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Left Column: Generator Controls */}
+          <div className="lg:col-span-5 space-y-5">
+            <div className="bg-zinc-900/70 border border-zinc-800/80 rounded-2xl p-5 shadow-xl space-y-5">
+              {/* Mode Toggle */}
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-2.5">
+                  Generation Mode
+                </label>
+                <div className="grid grid-cols-4 gap-1.5 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
+                  {[
+                    { id: 'one-shot', label: 'One-Shot', icon: Volume2 },
+                    { id: 'loop', label: 'Drums', icon: Repeat },
+                    { id: 'melody', label: 'Melody', icon: Music },
+                    { id: 'fx', label: 'FX', icon: Sparkles }
+                  ].map(({ id, label, icon: Icon }) => (
+                    <button
+                      key={id}
+                      onClick={() => handleModeChange(id)}
+                      className={`flex items-center justify-center gap-1 py-2.5 rounded-lg text-[11px] font-semibold transition-all ${
+                        mode === id
+                          ? 'bg-emerald-500 text-zinc-950 shadow-sm'
+                          : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-zinc-500 mt-2">
+                  Endpoint:{' '}
+                  <code className="text-emerald-400/90 font-mono">
+                    {mode === 'melody' && duration > 8 ? 'POST /v1/music (music_v2_5)' : 'POST /v1/sound-generation (v3)'}
+                  </code>
+                </p>
+              </div>
+
+              {/* Prompt Input */}
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-2">
+                  Sound Prompt
+                </label>
+                <textarea
+                  rows={3}
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  placeholder="Describe your kick, snare, loop, or melody..."
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500 resize-none leading-relaxed"
+                />
+                {/* Quick Presets */}
+                <div className="flex flex-wrap gap-1.5 mt-2.5">
+                  {(PRESETS[mode] || PRESETS['one-shot']).map((p, i) => (
+                    <button
+                      key={i}
+                      onClick={() => setPrompt(p)}
+                      className="text-[11px] px-2 py-1 rounded-md bg-zinc-800/70 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 transition-colors border border-zinc-800"
+                    >
+                      {p.slice(0, 28)}...
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Vibe, BPM & Key Grid */}
+              <div className="grid grid-cols-3 gap-2.5">
+                <label className="flex flex-col gap-1 text-[11px] font-medium text-zinc-400">
+                  Vibe Preset
+                  <select
+                    value={vibePreset}
+                    onChange={(e) => setVibePreset(e.target.value)}
+                    className="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-2 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                  >
+                    <option value="">None (Raw)</option>
+                    <option value="detroit">Detroit</option>
+                    <option value="sad_trap">Sad Trap</option>
+                    <option value="lofi">Lofi</option>
+                    <option value="rage">Rage</option>
+                    <option value="west_coast">West Coast</option>
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1 text-[11px] font-medium text-zinc-400">
+                  BPM
+                  <input
+                    type="number"
+                    min={60}
+                    max={200}
+                    value={bpm}
+                    onChange={(e) => setBpm(Number(e.target.value))}
+                    className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-[11px] font-medium text-zinc-400">
+                  Key
+                  <select
+                    value={musicalKey}
+                    onChange={(e) => setMusicalKey(e.target.value)}
+                    className="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-2 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                  >
+                    {MUSICAL_KEYS.map((k) => (
+                      <option key={k} value={k}>{k}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {/* Duration Slider */}
+              <div>
+                <div className="flex justify-between items-center mb-2">
+                  <label className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    Duration
+                  </label>
+                  <span className="text-xs font-mono font-semibold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded">
+                    {duration.toFixed(1)}s
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={mode === 'melody' ? 3 : 0.5}
+                  max={mode === 'melody' ? 30 : 22}
+                  step={0.5}
+                  value={duration}
+                  onChange={(e) => setDuration(parseFloat(e.target.value))}
+                  className="w-full accent-emerald-500 bg-zinc-800 h-2 rounded-lg cursor-pointer"
+                />
+              </div>
+
+              {/* Seamless Loop Checkbox */}
+              <div className="flex items-center justify-between bg-zinc-950/70 border border-zinc-800/80 p-3 rounded-xl">
+                <div className="flex items-center gap-2.5">
+                  <Repeat className={`w-4 h-4 ${isLoopingSeamless ? 'text-emerald-400' : 'text-zinc-500'}`} />
+                  <div>
+                    <div className="text-xs font-medium text-zinc-200">Seamless Loop</div>
+                    <div className="text-[10px] text-zinc-500">Crossfade tail for DAW grid looping</div>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={isLoopingSeamless}
+                  onChange={(e) => {
+                    setIsLoopingSeamless(e.target.checked);
+                    setLoopPreview(e.target.checked);
+                  }}
+                  className="w-4 h-4 accent-emerald-500 rounded cursor-pointer"
+                />
+              </div>
+
+              {/* Auto-Enhance Toggle */}
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoEnhance}
+                    onChange={(e) => setAutoEnhance(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-500 rounded cursor-pointer"
+                  />
+                  Auto-enhance prompt
+                </label>
+
+                <div className="flex items-center gap-1 bg-zinc-950 p-1 rounded-lg border border-zinc-800">
+                  {[1, 3].map((count) => (
+                    <button
+                      key={count}
+                      type="button"
+                      onClick={() => setBatchCount(count)}
+                      className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-colors ${
+                        batchCount === count
+                          ? 'bg-orange-600 text-white'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {count}x
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Prompt Influence (SFX v3 mode) */}
+              {!(mode === 'melody' && duration > 8) && (
+                <div>
+                  <div className="flex justify-between items-center mb-1.5">
+                    <label className="text-[11px] font-medium text-zinc-400">
+                      Prompt Influence
+                    </label>
+                    <span className="text-[11px] font-mono text-zinc-400">
+                      {promptInfluence.toFixed(2)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={1.0}
+                    step={0.05}
+                    value={promptInfluence}
+                    onChange={(e) => setPromptInfluence(parseFloat(e.target.value))}
+                    className="w-full accent-zinc-500 bg-zinc-800 h-1.5 rounded-lg cursor-pointer"
+                  />
+                </div>
+              )}
+
+              {/* Generate Button */}
+              <button
+                onClick={handleGenerate}
+                disabled={isGenerating}
+                className="w-full py-3.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-bold text-sm shadow-lg shadow-emerald-900/30 flex items-center justify-center gap-2 transition-all active:scale-[0.98]"
+              >
+                {isGenerating ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Synthesizing WAV...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    Generate {mode === 'one-shot' ? 'One-Shot' : mode === 'loop' ? 'Loop' : 'Melody'}
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Right Column: Waveform Preview & Export */}
+          <div className="lg:col-span-7 space-y-6">
+            {/* Waveform Card */}
+            <div className="bg-zinc-900/70 border border-zinc-800/80 rounded-2xl p-5 shadow-xl flex flex-col justify-between min-h-[300px]">
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-2">
+                  <FileAudio className="w-4 h-4 text-emerald-400" />
+                  <span className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                    Waveform Preview
+                  </span>
+                </div>
+                {currentFilename && (
+                  <span className="text-[11px] font-mono text-zinc-400 bg-zinc-950 px-2.5 py-1 rounded border border-zinc-800 truncate max-w-[200px] sm:max-w-xs">
+                    {currentFilename}
+                  </span>
+                )}
+              </div>
+
+              {/* WaveSurfer Container */}
+              <div className="relative bg-zinc-950 rounded-xl border border-zinc-800/90 p-4 flex items-center justify-center min-h-[156px]">
+                {!currentWavBlob && !isGenerating && (
+                  <div className="text-center text-zinc-600">
+                    <Wand2 className="w-8 h-8 mx-auto mb-2 opacity-40" />
+                    <p className="text-xs">Generate a sample to inspect waveform</p>
+                  </div>
+                )}
+                <div
+                  ref={waveformContainerRef}
+                  className={`w-full ${!currentWavBlob ? 'hidden' : 'block'}`}
+                />
+              </div>
+
+              {/* Playback & Save Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-3 mt-5 pt-4 border-t border-zinc-800/80">
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={togglePlay}
+                    disabled={!currentWavBlob}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-100 text-xs font-semibold transition-colors"
+                  >
+                    {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
+                    {isPlaying ? 'Pause' : 'Play'}
+                  </button>
+
+                  <button
+                    onClick={() => setLoopPreview(!loopPreview)}
+                    disabled={!currentWavBlob}
+                    className={`flex items-center gap-1.5 px-3 py-2.5 rounded-xl border text-xs font-medium transition-colors ${
+                      loopPreview
+                        ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                        : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <Repeat className="w-3.5 h-3.5" />
+                    Loop
+                  </button>
+                </div>
+
+                <button
+                  onClick={() => saveWavFile(currentWavBlob, currentFilename)}
+                  disabled={!currentWavBlob}
+                  className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 text-xs font-bold shadow-md shadow-emerald-900/20 transition-all"
+                >
+                  {flFolderHandle ? <Save className="w-4 h-4" /> : <Download className="w-4 h-4" />}
+                  {flFolderHandle ? 'Save to FL Folder' : 'Download WAV'}
+                </button>
+              </div>
+            </div>
+
+            {/* Draggable FL Studio Sample Cards */}
+            {generatedSamples.length > 0 && (
+              <div className="space-y-3">
+                {generatedSamples.map((sample) => (
+                  <SampleCard
+                    key={sample.id}
+                    wavBlob={sample.wavBlob}
+                    filename={sample.filename}
+                    variationLabel={sample.variationLabel}
+                    flFolderHandle={flFolderHandle}
+                    onLinkFolder={handleLinkFolder}
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* Session History */}
+            <div className="bg-zinc-900/50 border border-zinc-800/80 rounded-2xl p-5">
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  Session Rack ({history.length})
+                </h2>
+                {history.length > 0 && (
+                  <button
+                    onClick={() => setHistory([])}
+                    className="text-[11px] text-zinc-500 hover:text-red-400 flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3 h-3" /> Clear
+                  </button>
+                )}
+              </div>
+
+              {history.length === 0 ? (
+                <p className="text-xs text-zinc-600 py-4 text-center">
+                  Your generated WAV samples will appear here for quick A/B auditioning.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                  {history.map((item) => (
+                    <div
+                      key={item.id}
+                      onClick={() => loadFromHistory(item)}
+                      className={`flex items-center justify-between p-3 rounded-xl border cursor-pointer transition-all ${
+                        currentFilename === item.filename
+                          ? 'bg-emerald-500/10 border-emerald-500/40'
+                          : 'bg-zinc-950/60 border-zinc-800/70 hover:border-zinc-700'
+                      }`}
+                    >
+                      <div className="min-w-0 pr-3">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                            {item.mode}
+                          </span>
+                          <span className="text-xs font-medium text-zinc-200 truncate">
+                            {item.prompt}
+                          </span>
+                        </div>
+                        <div className="text-[10px] font-mono text-zinc-500 mt-1">
+                          {item.duration}s • 16-bit PCM WAV
+                        </div>
+                      </div>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          saveWavFile(item.blob, item.filename);
+                        }}
+                        className="p-2 rounded-lg bg-zinc-900 hover:bg-emerald-500 hover:text-zinc-950 text-zinc-400 border border-zinc-800 transition-colors shrink-0"
+                        title="Save WAV"
+                      >
+                        {flFolderHandle ? <Save className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}

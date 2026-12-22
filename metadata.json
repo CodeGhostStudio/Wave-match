@@ -1,0 +1,6 @@
+{
+  "name": "Sample Studio",
+  "description": "Installable audio sample generator and waveform trimmer built for FL Studio and modern DAWs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
